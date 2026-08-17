@@ -19,8 +19,15 @@ inputs:
     default: check
     required: false
   tinytex:
-    description: Install TinyTeX (needed for vignettes / PDF manuals).
-    default: "true"
+    description: |
+      Install TinyTeX. Off by default: check_r passes --no-manual to both
+      R CMD build and R CMD check, so no LaTeX is needed for the usual
+      pipeline. Turn this on only if you drop --no-manual or build PDF
+      vignettes. Note that setup-tinytex pulls TinyTeX from a GitHub
+      release, so enabling it makes the job fail whenever that download
+      is unavailable, and a composite action cannot mark the step
+      continue-on-error.
+    default: "false"
     required: false
   working-directory:
     description: |
@@ -47,8 +54,12 @@ runs:
         if [ -f DESCRIPTION ]; then
           "$run_sh" install_all
         fi
-        if [ -n "${{ inputs.packages }}" ]; then
-          "$run_sh" install_r ${{ inputs.packages }}
+        # `packages` uses pak syntax (any::rcmdcheck) for setup-r-dependencies
+        # on macOS/Windows. r-ci calls install.packages(), which does not
+        # understand the prefix, so strip it here.
+        pkgs=$(echo "${{ inputs.packages }}" | sed -E 's/(^|[[:space:]])[A-Za-z0-9_.-]+::/\1/g')
+        if [ -n "$pkgs" ]; then
+          "$run_sh" install_r $pkgs
         fi
 
     # --- macOS / Windows: r-lib/actions --------------------------------------
