@@ -19,6 +19,10 @@ use crate::project::plugin::Plugin;
 /// failing test's traceback without unbounded growth.
 const STDERR_BUF_CAP: usize = 8192;
 
+/// How long `run_test` waits for the stderr drain task to catch up after a
+/// worker's stdout closes unexpectedly, before reporting the crash.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 /// An async R/Python worker subprocess. One worker = one long-lived child;
 /// `run_test` writes a path on stdin and reads NDJSON until `Done`.
 pub struct RProcess {
@@ -247,6 +251,15 @@ impl RProcess {
                 if msg.starts_with("WORKER_STARTUP_FAILED:") {
                     return Err(e);
                 }
+                // stdout hitting EOF usually means the worker died, but the
+                // stderr drain task may not have read its last lines yet.
+                // Give it a moment to finish so the error carries the
+                // interpreter's own message instead of a bare "(EOF)".
+                if let Some(mut t) = self.stderr_task.take()
+                    && timeout(STDERR_DRAIN_GRACE, &mut t).await.is_err()
+                {
+                    t.abort();
+                }
                 let stderr_tail = self
                     .stderr_buf
                     .lock()
@@ -373,7 +386,90 @@ fn materialise_runner(project_root: &Path, plugin: &dyn Plugin, contents: &str) 
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating runner cache directory {}", dir.display()))?;
     let path = dir.join(plugin.runner_filename());
-    std::fs::write(&path, contents)
+    write_runner_atomically(&dir, &path, contents)
         .with_context(|| format!("writing runner cache file {}", path.display()))?;
     Ok(path)
+}
+
+/// Replace `path` with `contents` so that a concurrent reader sees either
+/// the old file or the new one, never a truncated one.
+///
+/// Every worker spawn (and, with `fork_workers = false`, every respawn
+/// after each test file) materialises the runner to the same path while
+/// sibling workers' interpreters may be reading it. A plain
+/// `std::fs::write` truncates first, so an interpreter starting in that
+/// window parses an empty or half-written script: Python exits silently
+/// (the pool sees a bare EOF) and R fails with "unexpected end of input".
+/// Writing to a temp file in the same directory and renaming it into
+/// place avoids that. The write is skipped entirely when the file already
+/// holds the right contents, which is the common case after the first
+/// spawn of a run.
+fn write_runner_atomically(dir: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if std::fs::read_to_string(path).is_ok_and(|s| s == contents) {
+        return Ok(());
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".scrutin-runner-")
+        .tempfile_in(dir)?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.flush()?;
+    match tmp.persist(path) {
+        Ok(_) => Ok(()),
+        // Windows refuses to rename over a file another process has open.
+        // If a sibling worker already put the right contents in place,
+        // that is as good as our own write.
+        Err(_) if std::fs::read_to_string(path).is_ok_and(|s| s == contents) => Ok(()),
+        Err(e) => Err(e.error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn runner_rewrite_never_exposes_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.py");
+        let a = "a".repeat(64 * 1024);
+        let b = "b".repeat(64 * 1024);
+        write_runner_atomically(dir.path(), &path, &a).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|contents| {
+                let (dir, path, stop) = (dir.path().to_path_buf(), path.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        write_runner_atomically(&dir, &path, &contents).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        for _ in 0..2000 {
+            let seen = std::fs::read_to_string(&path).unwrap();
+            assert!(seen == a || seen == b, "reader saw a partial runner ({} bytes)", seen.len());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn runner_rewrite_skips_identical_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.R");
+        write_runner_atomically(dir.path(), &path, "x <- 1\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        write_runner_atomically(dir.path(), &path, "x <- 1\n").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+        // No temp files left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
