@@ -14,6 +14,11 @@ on:
     workflows: ["Release"]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build (e.g. v0.0.24). Empty: use the dispatched ref."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -34,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ inputs.tag || github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
       - id: resolve
         shell: bash
@@ -58,8 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { rust: aarch64-apple-darwin,      vsce: darwin-arm64, runner: macos-14 }
-          - { rust: x86_64-apple-darwin,       vsce: darwin-x64,   runner: macos-14 }
+          - { rust: aarch64-apple-darwin,      vsce: darwin-arm64, runner: macos-15 }
+          - { rust: x86_64-apple-darwin,       vsce: darwin-x64,   runner: macos-15-intel }
           - { rust: x86_64-unknown-linux-gnu,  vsce: linux-x64,    runner: ubuntu-22.04 }
           - { rust: aarch64-unknown-linux-gnu, vsce: linux-arm64,  runner: ubuntu-22.04, cross: true }
           - { rust: x86_64-pc-windows-msvc,    vsce: win32-x64,    runner: windows-2022, ext: .exe }
