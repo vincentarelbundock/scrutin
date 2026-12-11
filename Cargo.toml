@@ -59,6 +59,10 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 
+# macOS 14 runners are retired; dist 0.31 still defaults to them for arm64.
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
