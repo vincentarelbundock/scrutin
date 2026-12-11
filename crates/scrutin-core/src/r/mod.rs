@@ -362,3 +362,55 @@ pub(crate) fn r_subprocess_cmd(runner_path: &str) -> Vec<String> {
     ]
 }
 
+
+/// Build the `R_LIBS` value that puts `lib` ahead of every other library
+/// while keeping the caller's existing `R_LIBS` entries. Used to expose the
+/// temp library from a pre-pool `R CMD INSTALL` to workers.
+///
+/// `R_LIBS` (not `R_LIBS_USER`) on purpose: overriding `R_LIBS_USER`
+/// replaces the user's personal library, so packages installed only there
+/// (tinytest, testthat, pkgload, ...) vanish from the worker's
+/// `.libPaths()`. `R_LIBS` entries are prepended to the search path and the
+/// user and site libraries stay visible behind them.
+pub fn prepend_r_libs(lib: &Path, existing: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let mut paths: Vec<std::path::PathBuf> = vec![lib.to_path_buf()];
+    if let Some(existing) = existing {
+        paths.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
+    }
+    // Library paths never contain the separator in practice; fall back to
+    // the temp lib alone rather than dropping it.
+    std::env::join_paths(&paths).unwrap_or_else(|_| lib.as_os_str().to_owned())
+}
+
+#[cfg(test)]
+mod r_libs_tests {
+    use super::prepend_r_libs;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    fn split(v: &OsStr) -> Vec<PathBuf> {
+        std::env::split_paths(v).collect()
+    }
+
+    #[test]
+    fn no_existing_r_libs_yields_temp_lib_only() {
+        let v = prepend_r_libs(Path::new("/tmp/scrutin-r-lib-x"), None);
+        assert_eq!(split(&v), vec![PathBuf::from("/tmp/scrutin-r-lib-x")]);
+    }
+
+    #[test]
+    fn existing_r_libs_kept_behind_temp_lib() {
+        let existing = std::env::join_paths(["/a/lib", "/b/lib"]).unwrap();
+        let v = prepend_r_libs(Path::new("/tmp/t"), Some(&existing));
+        assert_eq!(
+            split(&v),
+            vec![PathBuf::from("/tmp/t"), PathBuf::from("/a/lib"), PathBuf::from("/b/lib")]
+        );
+    }
+
+    #[test]
+    fn empty_existing_r_libs_ignored() {
+        let v = prepend_r_libs(Path::new("/tmp/t"), Some(OsStr::new("")));
+        assert_eq!(split(&v), vec![PathBuf::from("/tmp/t")]);
+    }
+}

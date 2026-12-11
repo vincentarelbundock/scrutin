@@ -123,7 +123,7 @@ pub async fn start_run(
     }
 
     // Local mutable copy of the package's suites so we can inject per-run
-    // env vars (e.g. `R_LIBS_USER` from a pre-pool `R CMD INSTALL`). The
+    // env vars (e.g. `R_LIBS` from a pre-pool `R CMD INSTALL`). The
     // pool constructors borrow these by reference, and the kept tempdirs
     // are moved into the spawned task below so they outlive the run.
     let mut suites: Vec<TestSuite> = pkg.test_suites.clone();
@@ -142,10 +142,14 @@ pub async fn start_run(
         }
         match install_r_package_to_tempdir(suite, log.as_ref()) {
             Ok(td) => {
-                let lib_path = td.path().to_string_lossy().into_owned();
-                suites[idx]
-                    .extra_env
-                    .push(("R_LIBS_USER".into(), lib_path));
+                // Prepend via R_LIBS so the user and site libraries (where
+                // tinytest/testthat usually live) stay on `.libPaths()`.
+                let r_libs = install_r_libs_value(
+                    td.path(),
+                    &pkg.env,
+                    std::env::var_os("R_LIBS").as_deref(),
+                );
+                suites[idx].extra_env.push(("R_LIBS".into(), r_libs));
                 install_tempdirs.push(td);
             }
             Err(err) => {
@@ -346,6 +350,24 @@ pub async fn start_run(
     Ok((handle, event_rx))
 }
 
+/// `R_LIBS` value for workers of a suite installed into `lib`. The base is
+/// the project's `[env] R_LIBS` when set (it is what the worker would
+/// otherwise see), else the scrutin process's own `R_LIBS`. The runner skips
+/// `[env]` keys already present in `extra_env`, so this merged value wins.
+fn install_r_libs_value(
+    lib: &std::path::Path,
+    pkg_env: &std::collections::BTreeMap<String, String>,
+    process_r_libs: Option<&std::ffi::OsStr>,
+) -> String {
+    let base = match pkg_env.get("R_LIBS") {
+        Some(v) => Some(std::ffi::OsStr::new(v.as_str())),
+        None => process_r_libs,
+    };
+    crate::r::prepend_r_libs(lib, base)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Install an R package source tree into a fresh temp library via
 /// `R CMD INSTALL`. Returns the kept `TempDir` (caller is responsible for
 /// keeping it alive — when dropped, the lib is wiped).
@@ -398,4 +420,31 @@ fn install_r_package_to_tempdir(
     }
 
     Ok(td)
+}
+
+#[cfg(test)]
+mod install_r_libs_tests {
+    use super::install_r_libs_value;
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    fn split(v: &str) -> Vec<PathBuf> {
+        std::env::split_paths(v).collect()
+    }
+
+    #[test]
+    fn project_env_r_libs_is_the_base() {
+        let mut env = BTreeMap::new();
+        let user = std::env::join_paths(["/proj/lib"]).unwrap();
+        env.insert("R_LIBS".to_string(), user.to_string_lossy().into_owned());
+        let v = install_r_libs_value(Path::new("/tmp/t"), &env, Some(OsStr::new("/proc/lib")));
+        assert_eq!(split(&v), vec![PathBuf::from("/tmp/t"), PathBuf::from("/proj/lib")]);
+    }
+
+    #[test]
+    fn process_r_libs_used_without_project_env() {
+        let v = install_r_libs_value(Path::new("/tmp/t"), &BTreeMap::new(), Some(OsStr::new("/proc/lib")));
+        assert_eq!(split(&v), vec![PathBuf::from("/tmp/t"), PathBuf::from("/proc/lib")]);
+    }
 }

@@ -97,7 +97,7 @@ impl RProcess {
         {
             cmd.env("SCRUTIN_LOAD_STRATEGY", suite.r_load.worker_env_value());
         }
-        // Per-suite extra env populated by the engine (e.g. R_LIBS_USER
+        // Per-suite extra env populated by the engine (e.g. R_LIBS
         // pointing at the temp library written by a pre-pool R CMD INSTALL).
         for (k, v) in &suite.extra_env {
             cmd.env(k, v);
@@ -123,7 +123,14 @@ impl RProcess {
         // [env] from .scrutin/config.toml. Applied LAST so user vars win over both
         // inherited parent env (tokio's default) and scrutin's own injections
         // above. An empty value is intentional -- sets the var to empty.
-        cmd.envs(pkg.env.iter());
+        // Exception: keys in `suite.extra_env` were computed by the engine with
+        // the [env] value already folded in (e.g. R_LIBS = temp lib + [env]
+        // R_LIBS), so they must not be overwritten here.
+        cmd.envs(
+            pkg.env
+                .iter()
+                .filter(|(k, _)| !suite.extra_env.iter().any(|(ek, _)| ek == *k)),
+        );
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

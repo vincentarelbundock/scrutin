@@ -57,7 +57,7 @@ pub struct TestSuite {
     /// Ignored for non-R suites.
     pub r_load: crate::r::LoadStrategy,
     /// Per-suite extra environment variables, populated at run time by
-    /// the engine (e.g. `R_LIBS_USER` after a pre-pool `R CMD INSTALL`).
+    /// the engine (e.g. `R_LIBS` after a pre-pool `R CMD INSTALL`).
     /// Applied after `plugin.env_vars` and after scrutin's own injections,
     /// but before user `[env]`, in `engine::runner::spawn_inner`.
     pub extra_env: Vec<(String, String)>,
